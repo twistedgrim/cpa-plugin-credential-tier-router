@@ -100,7 +100,7 @@ func (r *runtime) handleManagement(ctx context.Context, raw []byte) (managementR
 		if err := next.validate(); err != nil {
 			return managementError(http.StatusBadRequest, "Invalid settings values"), nil
 		}
-		if err := r.updateSettings(next); err != nil {
+		if err := r.updateSettings(ctx, next); err != nil {
 			return managementError(http.StatusInternalServerError, "Could not save settings"), nil
 		}
 		return jsonManagementResponse(http.StatusOK, map[string]any{"saved": true, "settings": next}), nil

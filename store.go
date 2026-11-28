@@ -12,14 +12,18 @@ type stateStore struct {
 }
 
 func (s stateStore) load() (persistedState, error) {
-	state := persistedState{Settings: defaultSettings(), Quota: map[string]quotaSnapshot{}}
 	raw, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
-		return state, nil
+		return persistedState{Settings: defaultSettings(), Quota: map[string]quotaSnapshot{}}, nil
 	}
 	if err != nil {
 		return persistedState{}, err
 	}
+	return decodeState(raw)
+}
+
+func decodeState(raw []byte) (persistedState, error) {
+	state := persistedState{Settings: defaultSettings(), Quota: map[string]quotaSnapshot{}}
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return persistedState{}, err
 	}

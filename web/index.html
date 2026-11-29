@@ -20,7 +20,7 @@
           <input id="autoApply" type="checkbox" role="switch">
           <span class="switch" aria-hidden="true"></span>
         </label>
-        <button class="button secondary" id="refreshButton" type="button">Refresh quota</button>
+        <button class="button secondary" id="refreshButton" type="button" disabled>Refresh quota</button>
       </div>
     </header>
 
@@ -50,10 +50,10 @@
     <section class="panel strategy-section">
       <div class="section-heading"><div><h2>Choose a routing strategy</h2><p>Tier changes mainly affect new requests; existing sessions may continue using their current credential.</p></div><span class="recommended-pill">Recommended: Quota bands</span></div>
       <div class="strategy-grid" id="strategyGrid" role="radiogroup" aria-label="Routing strategy">
-        <button class="strategy-card" type="button" role="radio" data-strategy="quota_bands" aria-checked="true"><span class="radio-mark"></span><strong>Quota bands</strong><small>Automatically assign Primary, Regular, Backup, or Paused based on remaining quota.</small><span class="strategy-rule">Defaults: ≥50% Primary · ≥20% Regular · 1%–19% Backup</span></button>
-        <button class="strategy-card" type="button" role="radio" data-strategy="balanced" aria-checked="false"><span class="radio-mark"></span><strong>Balanced rotation</strong><small>Keep healthy credentials at the same tier; CPA distributes requests in rotation.</small><span class="strategy-rule">For accounts with similar quota and reliability</span></button>
-        <button class="strategy-card" type="button" role="radio" data-strategy="reset_soon" aria-checked="false"><span class="radio-mark"></span><strong>Reset soon first</strong><small>Prioritize accounts with remaining quota that reset within 24 hours.</small><span class="strategy-rule">Use quota before it resets</span></button>
-        <button class="strategy-card" type="button" role="radio" data-strategy="manual" aria-checked="false"><span class="radio-mark"></span><strong>Manual tiers</strong><small>Choose Primary, Regular, Backup, or Paused for each account.</small><span class="strategy-rule">For fixed tier assignments</span></button>
+        <button class="strategy-card" type="button" disabled role="radio" data-strategy="quota_bands" aria-checked="true"><span class="radio-mark"></span><strong>Quota bands</strong><small>Automatically assign Primary, Regular, Backup, or Paused based on remaining quota.</small><span class="strategy-rule">Defaults: ≥50% Primary · ≥20% Regular · 1%–19% Backup</span></button>
+        <button class="strategy-card" type="button" disabled role="radio" data-strategy="balanced" aria-checked="false"><span class="radio-mark"></span><strong>Balanced rotation</strong><small>Keep healthy credentials at the same tier; CPA distributes requests in rotation.</small><span class="strategy-rule">For accounts with similar quota and reliability</span></button>
+        <button class="strategy-card" type="button" disabled role="radio" data-strategy="reset_soon" aria-checked="false"><span class="radio-mark"></span><strong>Reset soon first</strong><small>Prioritize accounts with remaining quota that reset within 24 hours.</small><span class="strategy-rule">Use quota before it resets</span></button>
+        <button class="strategy-card" type="button" disabled role="radio" data-strategy="manual" aria-checked="false"><span class="radio-mark"></span><strong>Manual tiers</strong><small>Choose Primary, Regular, Backup, or Paused for each account.</small><span class="strategy-rule">For fixed tier assignments</span></button>
       </div>
     </section>
 
@@ -97,7 +97,7 @@
 
     <footer class="action-bar">
       <div><strong id="changeSummary">Waiting for quota check</strong><p id="actionHint">Preview does not change credentials; Save and apply writes new tiers.</p></div>
-      <div class="action-buttons"><button class="button secondary" id="previewButton" type="button">Preview changes</button><button class="button primary" id="applyButton" type="button">Save and apply</button></div>
+      <div class="action-buttons"><button class="button secondary" id="previewButton" type="button" disabled>Preview changes</button><button class="button primary" id="applyButton" type="button" disabled>Save and apply</button></div>
     </footer>
     <div class="live-status" id="liveStatus" role="status" aria-live="polite"></div>
   </main>

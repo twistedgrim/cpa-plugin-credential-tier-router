@@ -47,7 +47,7 @@ test('existing plaintext fallback still works; missing and unusable entries yiel
   }
 });
 
-async function mountPlugin(previewResponse) {
+async function mountPlugin(previewResponse, fixture = {}) {
   const nodes = new Map();
   const node = id => {
     if (!nodes.has(id)) nodes.set(id, {
@@ -57,6 +57,7 @@ async function mountPlugin(previewResponse) {
     return nodes.get(id);
   };
   const provider = {value: 'codex'};
+  const strategies = ['quota_bands', 'manual'].map(strategy => ({dataset: {strategy}, handlers: {}, setAttribute() {}, addEventListener(event, handler) { this.handlers[event] = handler; }, focus() {}}));
   const window = {};
   window.parent = window;
   const settings = {strategy: 'quota_bands', providers: ['codex'], interval_minutes: 15, failure_threshold: 3, antigravity_group: 'gemini'};
@@ -66,17 +67,19 @@ async function mountPlugin(previewResponse) {
   vm.runInNewContext(source, {
     window, atob, TextDecoder, TextEncoder, URLSearchParams,
     location: {host, search: ''}, navigator: {userAgent: 'FixtureBrowser/2.0'},
-    localStorage: {getItem: () => v2}, setTimeout() {}, clearTimeout() {},
+    localStorage: {getItem: () => fixture.storage ? fixture.storage.value : v2}, setTimeout() {}, clearTimeout() {},
     document: {
       documentElement: node('html'), getElementById: node,
       querySelectorAll(selector) {
+        if (selector === '.strategy-card') return strategies;
+        if (selector === '#previewButton,#applyButton,#refreshButton') return ['previewButton', 'applyButton', 'refreshButton'].map(node);
         return selector.startsWith('.provider-choice') ? [provider].filter(input => !selector.endsWith(':checked') || input.checked) : [];
       },
     },
     async fetch(url, options) {
       calls.push([options.method || 'GET', url]);
       assert.ok(options.headers.Authorization === 'Bearer ' + fixtureKey, 'expected the remembered key');
-      if (url.endsWith('/state')) return json({settings, plan});
+      if (url.endsWith('/state')) return fixture.state ? fixture.state() : json({settings, plan});
       if (url.endsWith('/settings')) {
         assert.equal(options.headers['Content-Type'], 'application/json');
         assert.deepEqual(JSON.parse(options.body).providers, ['codex']);
@@ -87,8 +90,8 @@ async function mountPlugin(previewResponse) {
     },
   });
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(node('connectionNotice').hidden, true);
-  return {node, calls};
+  if (!fixture.skipConnectedAssertion) assert.equal(node('connectionNotice').hidden, true);
+  return {node, calls, strategies};
 }
 
 const managementPath = '/v0/management/plugins/credential-tier-router';
@@ -112,4 +115,47 @@ test('preview conflict and gateway errors render only fixed messages', async () 
     await node('previewButton').handlers.click();
     assert.equal(node('liveStatus').textContent, message);
   }
+});
+
+test('dashboard actions stay disabled through missing login and failed reconnect until state loads', async () => {
+  const markup = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  for (const id of ['refreshButton', 'previewButton', 'applyButton']) {
+    assert.match(markup, new RegExp(`id="${id}"[^>]* disabled`));
+  }
+  assert.equal((markup.match(/class="strategy-card" type="button" disabled/g) || []).length, 4);
+  const storage = {value: null};
+  let succeed = false;
+  let resolveState;
+  const {node, calls, strategies} = await mountPlugin(null, {
+    storage, skipConnectedAssertion: true,
+    state: () => succeed ? new Promise(resolve => { resolveState = resolve; }) : Promise.resolve({ok: false, status: 401}),
+  });
+  const actions = ['refreshButton', 'previewButton', 'applyButton'];
+  const assertDisabled = expected => {
+    for (const id of actions) assert.equal(node(id).disabled, expected, id);
+    for (const strategy of strategies) assert.equal(strategy.disabled, expected);
+  };
+  assertDisabled(true);
+  assert.equal(node('connectionNotice').hidden, false);
+  for (const id of actions) await node(id).handlers.click();
+  strategies[0].handlers.click();
+  node('providerFilter').handlers.change();
+  assert.equal(calls.length, 0);
+  storage.value = v2;
+  await node('retryConnection').handlers.click();
+  assertDisabled(true);
+  assert.equal(node('connectionNotice').hidden, false);
+  succeed = true;
+  const reconnect = node('retryConnection').handlers.click();
+  assertDisabled(true);
+  assert.equal(node('retryConnection').disabled, true);
+  await node('retryConnection').handlers.click();
+  assert.equal(calls.length, 2);
+  resolveState({ok: true, status: 200, json: async () => ({settings: {strategy: 'quota_bands', providers: ['codex']}, plan: {credentials: [], changes: 0}})});
+  await reconnect;
+  assertDisabled(false);
+  assert.equal(node('retryConnection').disabled, false);
+  assert.equal(node('connectionNotice').hidden, true);
+  await node('refreshButton').handlers.click();
+  assert.deepEqual(calls.map(call => call[0]), ['GET', 'GET', 'PUT', 'POST']);
 });

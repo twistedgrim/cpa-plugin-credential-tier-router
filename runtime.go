@@ -22,6 +22,8 @@ type runtime struct {
 	state     persistedState
 	latest    plan
 	store     stateStore
+	postgres  *postgresState
+	storeErr  error
 	cancel    context.CancelFunc
 	done      chan struct{}
 	nextProbe *time.Time
@@ -33,11 +35,13 @@ func newRuntime(host hostAPI) *runtime {
 	if statePath == "" {
 		statePath = filepath.Join("credential-tier-router", "state.json")
 	}
-	r := &runtime{host: host, store: stateStore{path: statePath}, done: make(chan struct{})}
-	if state, err := r.store.load(); err == nil {
-		r.state = state
-	} else {
-		r.state = persistedState{Settings: defaultSettings(), Quota: map[string]quotaSnapshot{}}
+	r := &runtime{host: host, store: stateStore{path: statePath}}
+	r.postgres, r.storeErr = postgresFromEnv()
+	r.state = persistedState{Settings: defaultSettings(), Quota: map[string]quotaSnapshot{}}
+	if r.postgres == nil && r.storeErr == nil {
+		if state, err := r.store.load(); err == nil {
+			r.state = state
+		}
 	}
 	return r
 }
@@ -49,7 +53,7 @@ func (r *runtime) handle(ctx context.Context, method string, request []byte) []b
 		if err != nil {
 			return failure("invalid_config", err.Error(), false)
 		}
-		if err := r.configure(cfg); err != nil {
+		if err := r.configure(ctx, cfg); err != nil {
 			return failure("invalid_config", err.Error(), false)
 		}
 		return success(registrationResult())
@@ -89,34 +93,74 @@ func decodeLifecycleConfig(raw []byte) (settings, error) {
 	return parsePluginConfig(configBytes)
 }
 
-func (r *runtime) configure(config settings) error {
+func (r *runtime) configure(ctx context.Context, config settings) error {
 	if err := config.validate(); err != nil {
 		return err
 	}
+	if r.postgres != nil {
+		r.runMu.Lock()
+		defer r.runMu.Unlock()
+	}
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.closed {
-		r.mu.Unlock()
 		return errors.New("plugin is shut down")
 	}
-	// Settings saved from the plugin page are the durable source of truth. Host
-	// config seeds a new installation but does not erase page changes on reload.
-	if _, err := os.Stat(r.store.path); errors.Is(err, os.ErrNotExist) {
-		r.state.Settings = config
+	if r.storeErr != nil {
+		return r.storeErr
 	}
-	if r.state.Quota == nil {
-		r.state.Quota = map[string]quotaSnapshot{}
+	// Host config seeds a new installation; it cannot overwrite saved settings.
+	if r.postgres != nil {
+		if r.postgres.conn != nil {
+			if err := r.postgres.check(ctx); err != nil {
+				return err
+			}
+		} else {
+			state, err := r.postgres.open(ctx, config)
+			if err != nil {
+				return err
+			}
+			r.state = state
+		}
+	} else {
+		if _, err := os.Stat(r.store.path); errors.Is(err, os.ErrNotExist) {
+			r.state.Settings = config
+		}
+		if err := r.store.save(r.state); err != nil {
+			return fmt.Errorf("save state: %w", err)
+		}
 	}
-	state := r.state
-	r.mu.Unlock()
-	if err := r.store.save(state); err != nil {
-		return fmt.Errorf("save state: %w", err)
-	}
-	r.restartWorker()
+	r.restartWorkerLocked()
 	return nil
 }
 
-func (r *runtime) restartWorker() {
+func (r *runtime) checkStateLocked(ctx context.Context) error {
+	if r.closed {
+		return errors.New("plugin is shut down")
+	}
+	if r.storeErr != nil {
+		return r.storeErr
+	}
+	if r.postgres != nil {
+		return r.postgres.check(ctx)
+	}
+	return nil
+}
+
+func (r *runtime) checkState(ctx context.Context) error {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.checkStateLocked(ctx)
+}
+
+func (r *runtime) saveStateLocked(ctx context.Context, state persistedState) error {
+	if r.postgres != nil {
+		return r.postgres.save(ctx, state)
+	}
+	return r.store.save(state)
+}
+
+func (r *runtime) restartWorkerLocked() {
 	if r.cancel != nil {
 		r.cancel()
 	}
@@ -125,7 +169,9 @@ func (r *runtime) restartWorker() {
 	r.done = make(chan struct{})
 	done := r.done
 	cfg := r.state.Settings
-	r.mu.Unlock()
+	if r.postgres != nil {
+		r.nextProbe = nil
+	}
 	go func() {
 		defer close(done)
 		if !cfg.AutoApply {
@@ -137,13 +183,29 @@ func (r *runtime) restartWorker() {
 		for {
 			next := time.Now().UTC().Add(cfg.interval())
 			r.mu.Lock()
+			if ctx.Err() != nil {
+				r.mu.Unlock()
+				return
+			}
 			r.nextProbe = &next
 			r.mu.Unlock()
 			select {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				_, _ = r.run(context.Background(), true, "Automatic scheduling")
+				runCtx := context.Background()
+				if r.postgres != nil {
+					runCtx = ctx
+				}
+				if _, err := r.run(runCtx, true, "Automatic scheduling"); errors.Is(err, errPostgresState) {
+					fmt.Fprintln(os.Stderr, "credential-tier-router:", err)
+					r.mu.Lock()
+					if r.done == done {
+						r.nextProbe = nil
+					}
+					r.mu.Unlock()
+					return
+				}
 				timer.Reset(cfg.interval())
 			}
 		}
@@ -162,6 +224,14 @@ func (r *runtime) shutdown() {
 	r.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if r.postgres != nil {
+		// Do not release the writer session while a host write is in flight.
+		r.runMu.Lock()
+		r.mu.Lock()
+		r.postgres.close()
+		r.mu.Unlock()
+		r.runMu.Unlock()
 	}
 	if done != nil {
 		select {
@@ -200,6 +270,10 @@ func managementRegistration() map[string]any {
 
 func (r *runtime) dashboard(ctx context.Context) (dashboardState, error) {
 	r.mu.Lock()
+	if err := r.checkStateLocked(ctx); err != nil {
+		r.mu.Unlock()
+		return dashboardState{}, err
+	}
 	latest := r.latest
 	cfg := r.state.Settings
 	history := append([]historyEntry(nil), r.state.History...)
@@ -265,6 +339,9 @@ func (r *runtime) run(ctx context.Context, apply bool, trigger string) (plan, er
 		return plan{}, errProbeInProgress
 	}
 	defer r.runMu.Unlock()
+	if err := r.checkState(ctx); err != nil {
+		return plan{}, err
+	}
 	files, err := r.host.listAuth(ctx)
 	if err != nil {
 		return plan{}, err
@@ -319,21 +396,40 @@ func (r *runtime) run(ctx context.Context, apply bool, trigger string) (plan, er
 			result.Unknown++
 		}
 	}
+	var applyErr error
 	if apply {
-		if err := r.applyPlan(ctx, files, result); err != nil {
-			r.recordHistory(trigger, result.Changes, 1, "Apply failed")
-			return plan{}, err
+		applyErr = r.applyPlan(ctx, files, result)
+		if errors.Is(applyErr, errPostgresState) {
+			return plan{}, applyErr
 		}
-		r.recordHistory(trigger, result.Changes, result.Unknown, historySummary(result))
 	}
 	r.mu.Lock()
-	r.state.Quota = cache
-	r.latest = result
+	defer r.mu.Unlock()
+	if r.postgres != nil && r.closed {
+		return plan{}, errors.New("plugin is shut down")
+	}
 	state := r.state
-	r.mu.Unlock()
-	if err := r.store.save(state); err != nil {
+	if applyErr != nil {
+		state.addHistory(trigger, result.Changes, 1, "Apply failed")
+		if r.postgres != nil {
+			if err := r.saveStateLocked(ctx, state); err != nil {
+				return plan{}, errors.Join(err, applyErr)
+			}
+		}
+		r.state = state
+		return plan{}, applyErr
+	}
+	if apply {
+		state.addHistory(trigger, result.Changes, result.Unknown, historySummary(result))
+	}
+	state.Quota = cache
+	if r.postgres == nil {
+		r.state, r.latest = state, result
+	}
+	if err := r.saveStateLocked(ctx, state); err != nil {
 		return plan{}, err
 	}
+	r.state, r.latest = state, result
 	return result, nil
 }
 
@@ -474,6 +570,11 @@ func (r *runtime) applyPlan(ctx context.Context, files []authFile, result plan) 
 		if err != nil {
 			return err
 		}
+		if r.postgres != nil {
+			if err := r.checkState(ctx); err != nil {
+				return err
+			}
+		}
 		if err := r.host.saveAuth(ctx, firstText(document.Name, file.Name), updated); err != nil {
 			return err
 		}
@@ -481,28 +582,35 @@ func (r *runtime) applyPlan(ctx context.Context, files []authFile, result plan) 
 	return nil
 }
 
-func (r *runtime) updateSettings(next settings) error {
+func (r *runtime) updateSettings(ctx context.Context, next settings) error {
+	if r.postgres != nil {
+		r.runMu.Lock()
+		defer r.runMu.Unlock()
+	}
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return errors.New("plugin is shut down")
+	}
+	if r.storeErr != nil {
+		return r.storeErr
+	}
 	state := r.state
 	state.Settings = next
-	if err := r.store.save(state); err != nil {
-		r.mu.Unlock()
+	if err := r.saveStateLocked(ctx, state); err != nil {
 		return err
 	}
-	r.state.Settings = next
+	r.state = state
 	r.latest = plan{}
-	r.mu.Unlock()
-	r.restartWorker()
+	r.restartWorkerLocked()
 	return nil
 }
 
-func (r *runtime) recordHistory(trigger string, changes, errorsCount int, summary string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (s *persistedState) addHistory(trigger string, changes, errorsCount int, summary string) {
 	entry := historyEntry{At: time.Now().UTC(), Trigger: trigger, Summary: summary, Changes: changes, Errors: errorsCount}
-	r.state.History = append([]historyEntry{entry}, r.state.History...)
-	if len(r.state.History) > 12 {
-		r.state.History = r.state.History[:12]
+	s.History = append([]historyEntry{entry}, s.History...)
+	if len(s.History) > 12 {
+		s.History = s.History[:12]
 	}
 }
 

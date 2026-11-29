@@ -79,9 +79,63 @@ codex_weekly_primary_min: 50
 codex_weekly_regular_min: 20
 ```
 
+## State storage
+
+The default remains `credential-tier-router/state.json`, relative to the CPA working directory. Override it with `CREDENTIAL_TIER_ROUTER_STATE_PATH`. Existing files and settings defaults are unchanged. Settings saved through the plugin are authoritative; CPA config seeds a new state store only.
+
+### Opt in to PostgreSQL
+
+Set the following on the CPA process and restart it. Keep the DSN in a secret, outside `config.yaml` and the plugin UI.
+
+- `CREDENTIAL_TIER_ROUTER_POSTGRES_DSN`: a dedicated DSN with an explicit host, database and plugin role. Use `sslmode=verify-full` for remote PostgreSQL and connect directly to the writable primary. Transaction and statement pooling are unsupported.
+- `CREDENTIAL_TIER_ROUTER_POSTGRES_SCHEMA`: a dedicated schema name such as `credential_tiers`. Use up to 63 lowercase letters, digits or underscores, with no leading digit. `public` and system schemas are disallowed.
+- `CREDENTIAL_TIER_ROUTER_POSTGRES_IMPORT` (optional): absolute path to the old `state.json`, used only when the PostgreSQL row does not exist.
+
+Provision the schema and table as a database administrator or migration role. In `psql`, with a pre-created plugin login role named `credential_tiers_runtime`:
+
+```sql
+BEGIN;
+CREATE SCHEMA credential_tiers;
+SET LOCAL search_path TO credential_tiers;
+\i sql/postgres.sql
+GRANT USAGE ON SCHEMA credential_tiers TO credential_tiers_runtime;
+GRANT SELECT, INSERT, UPDATE ON credential_tiers.plugin_state_v1 TO credential_tiers_runtime;
+COMMIT;
+```
+
+The plugin never creates tables or copies auth documents into its table. The row contains settings, quota snapshots and apply history in the existing JSON format. Protect it as operational data: it contains credential identifiers and quota details. If any PostgreSQL setting is supplied, invalid configuration or database failure never falls back to the local file. A startup failure rejects plugin registration. A database error on the registered writer session blocks further state operations until the plugin restarts; it never reconnects and reuses cached state.
+
+**Why this is separate from CPA's Postgres store:** in CLIProxyAPI v8.1.7, [native ABI v1](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.7/internal/pluginhost/loader_unix.go#L14-L39) gives plugins a host RPC callback and a function to free returned buffers. The [callback dispatcher](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.7/internal/pluginhost/host_callbacks.go#L141-L189) exposes model, HTTP, stream, log, auth, affinity and cooldown operations. It has no plugin state or database API. [`host.auth.save`](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.7/internal/pluginhost/auth_callbacks.go#L118-L135) is for credential writeback. The [internal Postgres store](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.7/internal/store/postgresstore.go#L23-L57) owns host config, auth and cooldown data, plus its [refresh journal](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.7/internal/store/postgres_refresh_journal.go). The plugin uses none of those tables or `PGSTORE_DSN`.
+
+### Migrate and roll back
+
+1. Disable auto-apply in the saved settings, stop the old writer, and back up `state.json`. Point `CREDENTIAL_TIER_ROUTER_POSTGRES_IMPORT` at that snapshot and start one CPA instance with the PostgreSQL settings above. For a fresh installation, leave the import variable unset. Import validates the file and leaves it untouched. Once a row exists, the file is ignored; remove the import variable after verifying the new state, including settings and history.
+2. To return to file storage while retaining PostgreSQL changes, stop the writer and export the row as `state.json`. Use a read-capable `psql` connection, for example via a configured service and password file. Write to a temporary file in the state directory and rename it only after a successful, nonempty export:
+
+   ```sh
+   umask 077
+   state_path=/path/to/credential-tier-router/state.json
+   tmp=$(mktemp "${state_path}.XXXXXX")
+   if psql 'service=credential_tiers' -XqAt -v ON_ERROR_STOP=1 \
+       -c 'SELECT payload FROM credential_tiers.plugin_state_v1 WHERE singleton' > "$tmp" && [ -s "$tmp" ]; then
+       mv "$tmp" "$state_path"
+   else
+       rm -f "$tmp"
+       exit 1
+   fi
+   ```
+
+   If PostgreSQL is unavailable, restore the pre-migration file and expect to lose state changes since the backup. Unset all three PostgreSQL variables, point the file backend at the restored file, and restart. Switching stores does not undo credential priority updates already sent to CPA. Keep the database row and file backups until rollback is verified.
+
+### Writer and scheduler limits
+
+Run exactly one Credential Tiers writer for a set of CPA credentials. A direct PostgreSQL session holds a database-scoped advisory lock per plugin schema for the lifetime of the registered plugin. A contender rejects registration and never starts its scheduler. Settings changes and reconfiguration serialize with manual and automatic probes in PostgreSQL mode; snapshot writes cannot overwrite a newer settings save. During graceful shutdown the plugin cancels automatic work, drains the active probe/apply, then releases the lock. Use stop-then-start upgrades rather than overlapping plugin reloads or rolling replacements.
+
+The lock protects plugin state only. It does not fence `host.auth.save` on the CPA side. The plugin checks its writer session before each auth save, but the database can fail between that check and the host write, or a host write can succeed before the state snapshot fails to commit. A single apply can also partially update credentials. For PostgreSQL failover or moving the writer, stop or fence the old CPA process before starting another and reconcile credential priorities if a write was in flight. Active-active, automatic leader election and failover, and atomic host writeback are unsupported. Do not run a file-backed instance or another schema against the same credential set at the same time.
+
 ## Build
 
-Go 1.24 and a C compiler are required because CPA's native plugin ABI uses cgo.
+Go 1.25 or newer and a C compiler are required for the PostgreSQL driver and CPA's cgo plugin ABI.
 
 ```bash
 make test
@@ -90,7 +144,13 @@ node --test web/app.test.cjs
 make package VERSION=0.1.3
 ```
 
-The package target writes a platform zip and checksum into `dist/`.
+The package target writes a platform zip and checksum into `dist/`. The Docker integration suite uses a disposable PostgreSQL container, a loopback-only port and synthetic credentials; it removes the container and its volume on exit. Run the same command on another Docker host:
+
+```bash
+bash scripts/test-postgres.sh
+```
+
+Set `POSTGRES_TEST_IMAGE` to pin another PostgreSQL 17 image tag or digest.
 
 ## Security
 
